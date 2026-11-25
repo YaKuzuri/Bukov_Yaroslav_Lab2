@@ -1,2 +1,7 @@
 data/
 venv/
+*.html
+# Скомпилированные файлы и кэш Python
+__pycache__/
+*.py[cod]
+*$py.class
