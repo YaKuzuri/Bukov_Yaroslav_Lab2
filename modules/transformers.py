@@ -1,37 +1,46 @@
 import pandas as pd
 import numpy as np
+from sklearn.base import BaseEstimator, TransformerMixin
 
 
-CATEGORICAL_COLS = ["listing_id", "district", "house_type", "parking", "seller_type"]
+
+
+ID_COLS = ["listing_id"]
+NONORDINAL_COLS = ["district", "house_type", "parking", "seller_type"]
 ORDINAL_COLS = ["renovation", "furniture"]
-AREA_COL = ["total_area", "living_area", "kitchen_area"]
-DISTANCE_COL = ["metro_distance_m", "distance_to_center_km"]
-NUMERIC_COLS = [
+CATEGORICAL_COLS = NONORDINAL_COLS + ORDINAL_COLS
+AREA_COLS = ["total_area", "living_area", "kitchen_area"]
+DISTANCE_COLS = ["metro_distance_m", "distance_to_center_km"]
+CONTINUOUS_COLS = ["ceiling_height", "description_length", "rent_rub"] + AREA_COLS + DISTANCE_COLS
+DISCRET_COLS = [
     "year_built", 
     "floors_total", 
     "floor", 
     "rooms", 
-    "ceiling_height", 
-    "balcony", 
-    "description_length", 
-    "response_time_hours", 
+    "balcony",  
     "max_tenants",
-    "rent_rub"
-    ] + AREA_COL + DISTANCE_COL
+    ]
+
+NUMERIC_COLS = DISCRET_COLS + CONTINUOUS_COLS
 BOOLEN_COLS = ["elevator", "appliances", "pets_allowed"]
 DATE_COLS = ["publication_date"]
+
+
+def del_response_time_hours(X: pd.DataFrame) -> pd.DataFrame:
+    """Удаляет response_time_hours из датасета, как недоступный на момент предсказания признак"""
+    
+    return X.drop(columns=['response_time_hours']) 
 
 
 def make_dtypes_map() -> dict:
     """Возвращает словарь с типами данных для каждого столбца в датасете. """
     dtypes_map = {}
 
-    # Добавляем типы для категориальных колонок
-    for col in CATEGORICAL_COLS:
+    for col in ID_COLS:
         dtypes_map[col] = str
 
-    # Добавляем типы для порядковых колонок
-    for col in ORDINAL_COLS:
+    # Добавляем типы для категориальных колонок
+    for col in CATEGORICAL_COLS:
         dtypes_map[col] = str
 
     # Добавляем типы для числовых колонок
@@ -43,6 +52,8 @@ def make_dtypes_map() -> dict:
 
 def clean_rooms(X: pd.DataFrame) -> pd.DataFrame:
     df = X.copy()
+    df['is_studio'] = df['rooms'].str.contains('студия', na=False).astype(int)
+
     df['rooms'] = (
         df['rooms']
         .str.lower()
@@ -76,8 +87,7 @@ def iqr_clean(
       - 'info'   : выводит границы и количество выбросов, возвращает None
     """
     series = np.log1p(df[col]) if use_log else df[col]
-    q1 = series.quantile(0.25)
-    q3 = series.quantile(0.75)
+    q1, q3 = series.quantile([0.25, 0.75])
     iqr = q3 - q1
 
     lower = q1 - k * iqr
@@ -114,4 +124,163 @@ def iqr_clean(
         return df_out
 
     raise ValueError(f"Неизвестный режим mode='{mode}'. Используйте 'filter', 'clip' или 'info'.")
+
+
+# def fillna_by_cols(
+#     df: pd.DataFrame, 
+#     na_col: str, 
+#     by_cols: list[str], 
+#     rounding: int | None = 0
+# ) -> pd.DataFrame:
+#     """Заполняет пропуски иерархической медианой по убыванию числа признаков."""
+#     df = df.copy()
+#     # Сохраняем исходный столбец, чтобы искусственные значения не искажали медиану на следующих шагах
+#     orig_col = df[na_col].copy()
+    
+#     # Идем от всех столбцов до одного: len(by_cols), len(by_cols)-1, ..., 1
+#     for i in range(len(by_cols), 0, -1):
+#         cols = by_cols[:i]
+#         medians = orig_col.groupby([df[c] for c in cols], dropna=False).transform('median')
+#         df[na_col] = df[na_col].fillna(medians)
+        
+#         # Если пропусков больше не осталось, прерываем цикл досрочно
+#         if not df[na_col].isna().any():
+#             break
+            
+#     # Оставшиеся единичные пропуски закрываем общей медианой
+#     df[na_col] = df[na_col].fillna(orig_col.median())
+    
+#     # Округляем, если параметр задан
+#     if rounding is not None:
+#         df[na_col] = df[na_col].round(rounding)
+#         if rounding == 0:
+#             df[na_col] = df[na_col].astype('Int64') # Опционально: перевод в целочисленный тип
+            
+#     return df
+
+
+class MultiHierarchicalMedianImputer(BaseEstimator, TransformerMixin):
+    def __init__(
+        self, 
+        impute_map: dict[str, list[str] | tuple[list[str], int | None]], 
+        default_rounding: int | None = None
+    ):
+        """
+        impute_map: словарь вида:
+            - {'col_name': (['by_col1', 'by_col2'], rounding)} — с индивидуальным округлением
+            - {'col_name': ['by_col1', 'by_col2']} — с округлением default_rounding
+        default_rounding: округление по умолчанию (None — без округления)
+        """
+        self.impute_map = impute_map
+        self.default_rounding = default_rounding
+
+    def _parse_config(self, config):
+        """Разбирает значение из словаря на (by_cols, rounding)."""
+        if isinstance(config, tuple):
+            return config[0], config[1]
+        return config, self.default_rounding
+
+    def fit(self, X: pd.DataFrame, y=None):
+        self.medians_ = {}
+        self.global_medians_ = {}
+
+        for na_col, config in self.impute_map.items():
+            by_cols, _ = self._parse_config(config)
+            self.medians_[na_col] = []
+            
+            for i in range(len(by_cols), 0, -1):
+                cols = by_cols[:i]
+                agg = X.groupby(cols, dropna=False)[na_col].median()
+                self.medians_[na_col].append((cols, agg))
+            
+            self.global_medians_[na_col] = X[na_col].median()
+            
+        return self
+
+    def transform(self, X: pd.DataFrame) -> pd.DataFrame:
+        X = X.copy()
+
+        for na_col, config in self.impute_map.items():
+            _, rounding = self._parse_config(config)
+
+            # 1. Заполняем по иерархии групп
+            for cols, agg in self.medians_[na_col]:
+                if not X[na_col].isna().any():
+                    break
+                
+                mapped = X[cols].merge(
+                    agg.rename('_median'), 
+                    on=cols, 
+                    how='left'
+                )['_median'].values
+                
+                X[na_col] = X[na_col].fillna(pd.Series(mapped, index=X.index))
+
+            # 2. Закрываем остатки общей медианой из train
+            X[na_col] = X[na_col].fillna(self.global_medians_[na_col])
+
+            # 3. Индивидуальное округление
+            if rounding is not None:
+                X[na_col] = X[na_col].round(rounding)
+                if rounding == 0:
+                    # Используем стандартный int64 (без пропусков он безопасен для sklearn)
+                    X[na_col] = X[na_col].astype('int64')
+
+        return X
+
+    def get_feature_names_out(self, input_features=None):
+        return input_features
+
+
+
+
+
+# 1. Кастомный трансформер для очистки текста и приведения категорий
+class CategoricalCleaner(BaseEstimator, TransformerMixin):
+    def __init__(self):
+        self.renovation_map = {
+            'без ремонта': 'без ремонта',
+            'нет ремонта': 'без ремонта',
+            'требует ремонта': 'без ремонта',
+            'косметический': 'косметический',
+            'косм.': 'косметический',
+            'косметический ремонт': 'косметический',
+            'косметика': 'косметический',
+            'евроремонт': 'евроремонт',
+            'евро': 'евроремонт',
+            'евро-ремонт': 'евроремонт',
+            'дизайнерский': 'дизайнерский',
+            'дизайнерский ремонт': 'дизайнерский',
+            'дизайн': 'дизайнерский',
+            'авторский': 'дизайнерский'
+        }
+
+    def fit(self, X, y=None):
+        # Запоминаем имена столбцов при обучении
+        if hasattr(X, 'columns'):
+            self.feature_names_in_ = np.asarray(X.columns, dtype=object)
+        return self
+
+    def transform(self, X):
+        X = X.copy()
+        
+        for col in X.columns:
+            # Приводим к строке, убираем пробелы по краям и переводим в нижний регистр
+            X[col] = X[col].astype(str).str.strip().str.lower()
+            # Заменяем строковые 'nan' и 'none' на реальный np.nan
+            X[col] = X[col].replace({'nan': np.nan, 'none': np.nan, '': np.nan})
+            
+        if 'renovation' in X.columns:
+            X['renovation'] = X['renovation'].map(self.renovation_map)
+            
+        return X
+
+    # Обязательно для корректной работы .set_output(transform="pandas")
+    def get_feature_names_out(self, input_features=None):
+        if input_features is not None:
+            return np.asarray(input_features, dtype=object)
+        return getattr(self, 'feature_names_in_', None)
+    
+
+
 
