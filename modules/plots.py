@@ -138,3 +138,20 @@ def qq_plots(df: pd.DataFrame, cols: list) -> pd.DataFrame:
     }, index=SKEWED)
 
     return compare.round(2)
+
+
+def plot_corr_heatmap(df: pd.DataFrame, corr_cols: list['str'], method: str = "spearman") -> None:
+
+    corr = df[corr_cols].corr(method="spearman")
+    mask = np.triu(np.ones_like(corr, dtype=bool), k=1)
+
+    fig, ax = plt.subplots(figsize=(11, 9))
+    sns.heatmap(
+        corr, mask=mask, cmap=ss.DIVERGING_CMAP, vmin=-1, vmax=1, center=0,
+        annot=True, fmt=".2f", annot_kws={"size": 7}, linewidths=0.5,
+        cbar_kws={"shrink": 0.7, "label": "Spearman ρ"}, ax=ax
+    )
+    ax.set_title("Тепловая карта корреляция")
+    ax.grid(False)
+    plt.tight_layout()
+    plt.show()

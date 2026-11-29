@@ -1,6 +1,7 @@
 import pandas as pd
 import numpy as np
-from sklearn.base import BaseEstimator, TransformerMixin
+from sklearn.base import BaseEstimator, TransformerMixin, OneToOneFeatureMixin
+from sklearn.utils.validation import validate_data, check_is_fitted
 
 
 
@@ -32,22 +33,10 @@ def del_response_time_hours(X: pd.DataFrame) -> pd.DataFrame:
     return X.drop(columns=['response_time_hours']) 
 
 
-def make_dtypes_map() -> dict:
-    """Возвращает словарь с типами данных для каждого столбца в датасете. """
-    dtypes_map = {}
-
-    for col in ID_COLS:
-        dtypes_map[col] = str
-
-    # Добавляем типы для категориальных колонок
-    for col in CATEGORICAL_COLS:
-        dtypes_map[col] = str
-
-    # Добавляем типы для числовых колонок
-    for col in NUMERIC_COLS:
-        dtypes_map[col] = float
-
-    return dtypes_map
+# Функции для приведения типов
+def to_numeric(X):
+  # Переводим в DataFrame, приводим каждую колонку к числу (ошибки станут NaN)
+  return pd.DataFrame(X).apply(pd.to_numeric, errors='coerce')
 
 
 def clean_rooms(X: pd.DataFrame) -> pd.DataFrame:
@@ -126,37 +115,76 @@ def iqr_clean(
     raise ValueError(f"Неизвестный режим mode='{mode}'. Используйте 'filter', 'clip' или 'info'.")
 
 
-# def fillna_by_cols(
-#     df: pd.DataFrame, 
-#     na_col: str, 
-#     by_cols: list[str], 
-#     rounding: int | None = 0
-# ) -> pd.DataFrame:
-#     """Заполняет пропуски иерархической медианой по убыванию числа признаков."""
-#     df = df.copy()
-#     # Сохраняем исходный столбец, чтобы искусственные значения не искажали медиану на следующих шагах
-#     orig_col = df[na_col].copy()
-    
-#     # Идем от всех столбцов до одного: len(by_cols), len(by_cols)-1, ..., 1
-#     for i in range(len(by_cols), 0, -1):
-#         cols = by_cols[:i]
-#         medians = orig_col.groupby([df[c] for c in cols], dropna=False).transform('median')
-#         df[na_col] = df[na_col].fillna(medians)
+class ConditionalColumnSwapper(BaseEstimator, TransformerMixin, OneToOneFeatureMixin):
+    def __init__(self, col_pairs, condition="gt"):
+        """
+        col_pairs: список кортежей вида [('col1', 'col2'), ('col3', 'col4')]
+        condition: условие замены ('gt' -> col1 > col2, 'lt' -> col1 < col2)
+        """
+        self.col_pairs = col_pairs
+        self.condition = condition
+
+    def fit(self, X, y=None):
+        # Автоматически устанавливает self.n_features_in_ и self.feature_names_in_
+        validate_data(self, X, dtype=None, reset=True, skip_check_array=True)
+        return self
+
+    def transform(self, X):
+        check_is_fitted(self)
+        # Проверяет соответствие числа и имён признаков тем, что были при fit
+        validate_data(self, X, dtype=None, reset=False, skip_check_array=True)
+        X_copy = X.copy()
         
-#         # Если пропусков больше не осталось, прерываем цикл досрочно
-#         if not df[na_col].isna().any():
-#             break
+        for col1, col2 in self.col_pairs:
+            if self.condition == "gt":
+                mask = X_copy[col1] > X_copy[col2]
+            elif self.condition == "lt":
+                mask = X_copy[col1] < X_copy[col2]
+            else:
+                raise ValueError("Условие должно быть 'gt' (больше) или 'lt' (меньше)")
+                
+            X_copy.loc[mask, [col1, col2]] = (
+                X_copy.loc[mask, [col2, col1]].to_numpy()
+            )
             
-#     # Оставшиеся единичные пропуски закрываем общей медианой
-#     df[na_col] = df[na_col].fillna(orig_col.median())
-    
-#     # Округляем, если параметр задан
-#     if rounding is not None:
-#         df[na_col] = df[na_col].round(rounding)
-#         if rounding == 0:
-#             df[na_col] = df[na_col].astype('Int64') # Опционально: перевод в целочисленный тип
-            
-#     return df
+        return X_copy
+
+
+def replace_invalid_floors(df):
+    # Делаем копию, чтобы не словить SettingWithCopyWarning и не менять исходный датафрейм
+    df = df.copy()
+    df.loc[df["floors_total"] <= 0, "floors_total"] = np.nan
+    return df
+
+
+class ThresholdDivisorCleaner(BaseEstimator, TransformerMixin, OneToOneFeatureMixin):
+    """
+    Удаляет лишний порядоки в столбцах DataFrame, которые превышают заданный порог.
+    """
+
+    def __init__(self, columns, threshold=200, divisor=100):
+        self.columns = columns
+        self.threshold = threshold
+        self.divisor = divisor
+
+    def fit(self, X, y=None):
+        # Автоматически устанавливает self.n_features_in_ и self.feature_names_in_
+        validate_data(self, X, dtype=None, reset=True, skip_check_array=True)
+        return self
+
+    def transform(self, X):
+        check_is_fitted(self)
+        # Проверяет соответствие числа и имён признаков тем, что были при fit
+        validate_data(self, X, dtype=None, reset=False, skip_check_array=True)
+        X_copy = X.copy()
+        # Если передали строку с одним названием, превращаем её в список для удобства
+        cols = [self.columns] if isinstance(self.columns, str) else self.columns
+
+        for col in cols:
+            if col in X_copy.columns:
+                mask = X_copy[col] > self.threshold
+                X_copy.loc[mask, col] /= self.divisor
+        return X_copy
 
 
 class MultiHierarchicalMedianImputer(BaseEstimator, TransformerMixin):
