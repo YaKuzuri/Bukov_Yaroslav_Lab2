@@ -260,9 +260,6 @@ class MultiHierarchicalMedianImputer(BaseEstimator, TransformerMixin):
         return input_features
 
 
-
-
-
 # 1. Кастомный трансформер для очистки текста и приведения категорий
 class CategoricalCleaner(BaseEstimator, TransformerMixin):
     def __init__(self):
@@ -311,4 +308,154 @@ class CategoricalCleaner(BaseEstimator, TransformerMixin):
     
 
 
+class RawFeatureExtractor(BaseEstimator, TransformerMixin):
+    """
+    Выполняется В САМОМ НАЧАЛЕ (до dropper и исправления аномалий).
+    Извлекает дату, скорость ответа и фиксирует факт наличия «грязных» данных до их чистки.
+    """
+    def fit(self, X, y=None):
+        return self
 
+    def transform(self, X):
+        df = X.copy()
+
+        # 1. Временные признаки из publication_date
+        if "publication_date" in df.columns:
+            dt = pd.to_datetime(df["publication_date"], errors="coerce")
+            df["pub_month"] = dt.dt.month.fillna(-1).astype(int)
+            df["pub_dayofweek"] = dt.dt.dayofweek.fillna(-1).astype(int)
+
+        # 3. Флаг аномалий в сырых данных (до того, как swap и cleaners их исправят)
+        tot = pd.to_numeric(df.get("total_area"), errors="coerce")
+        liv = pd.to_numeric(df.get("living_area"), errors="coerce")
+        kit = pd.to_numeric(df.get("kitchen_area"), errors="coerce")
+        flr = pd.to_numeric(df.get("floor"), errors="coerce")
+        flr_tot = pd.to_numeric(df.get("floors_total"), errors="coerce")
+        yr = pd.to_numeric(df.get("year_built"), errors="coerce")
+
+        anomaly_liv_plus_kit = (liv + kit) > tot
+        anomaly_flr_more_flr_tot = flr > flr_tot
+        anomaly_yr_more_2026 = yr > 2026
+        anomaly_tot_less_0 = tot <= 0
+
+        df["anomaly_liv_plus_kit"] = anomaly_liv_plus_kit.fillna(False).astype(int)
+        df["anomaly_flr_more_flr_tot"] = anomaly_flr_more_flr_tot.fillna(False).astype(int)
+        df["anomaly_yr_more_2026"] = anomaly_yr_more_2026.fillna(False).astype(int)
+        df["anomaly_tot_less_0"] = anomaly_tot_less_0.fillna(False).astype(int)
+
+        anomaly_mask = (
+            (anomaly_liv_plus_kit)
+            | (anomaly_flr_more_flr_tot)
+            | (anomaly_yr_more_2026)
+            | (anomaly_tot_less_0)
+        )
+        df["has_data_anomaly"] = anomaly_mask.fillna(False).astype(int)
+
+        return df
+
+    def set_output(self, *, transform=None):
+        return self
+
+
+class DomainFeatureGenerator(BaseEstimator, TransformerMixin):
+    """
+    Выполняется ПОСЛЕ всех импутаций (данные чистые и без NaN), но ДО кодирования.
+    Считает отношения, comfort_score и групповые статистики строго по train-фолду.
+    """
+    def __init__(self, current_year=2026):
+        self.current_year = current_year
+
+    def fit(self, X, y=None):
+        df = X.copy()
+        # Запоминаем агрегаты на train во избежание утечки данных (Data Leakage)
+        self.district_rooms_area_mean_ = (
+            df.groupby(["district", "rooms"])["total_area"].mean().to_dict()
+        )
+        self.district_area_mean_ = df.groupby("district")["total_area"].mean().to_dict()
+        self.global_area_mean_ = df["total_area"].mean()
+
+        self.district_metro_median_ = (
+            df.groupby("district")["metro_distance_m"].median().to_dict()
+        )
+        self.global_metro_median_ = df["metro_distance_m"].median()
+
+        self.house_type_area_mean_ = (
+            df.groupby("house_type")["total_area"].mean().to_dict()
+        )
+        return self
+
+    def transform(self, X):
+        df = X.copy()
+        eps = 1e-5
+
+        # --- 1. Пространство и планировка ---
+        safe_total_area = df["total_area"].clip(lower=1.0)
+        df["living_ratio"] = df["living_area"] / safe_total_area
+        df["kitchen_ratio"] = df["kitchen_area"] / safe_total_area
+        df["non_living_area"] = df["total_area"] - df["living_area"] - df["kitchen_area"]
+
+        # Учёт студий (rooms == 0): делим на 1, чтобы избежать inf
+        effective_rooms = np.where(df["rooms"] == 0, 1, df["rooms"]).clip(min=1)
+        df["avg_room_area"] = np.where(
+            df["rooms"] == 0,
+            df["total_area"],
+            df["living_area"] / effective_rooms,
+        )
+
+        df["volume_m3"] = df["total_area"] * df["ceiling_height"]
+        df["area_per_tenant"] = df["total_area"] / df["max_tenants"].clip(lower=1.0)
+
+        # --- 2. Этажность и дом ---
+        safe_floors_total = df["floors_total"].clip(lower=1.0)
+        df["is_first_floor"] = (df["floor"] == 1).astype(int)
+        df["is_last_floor"] = (df["floor"] == df["floors_total"]).astype(int)
+        df["floor_ratio"] = df["floor"] / safe_floors_total
+
+        # elevator на этом этапе уже очищен CategoricalCleaner ("no" / "yes")
+        is_no_elevator = df["elevator"].astype(str).str.lower().isin(["no", "0", "false"])
+        df["walk_up_high"] = (is_no_elevator & (df["floor"] >= 4)).astype(int)
+
+        df["building_age"] = (self.current_year - df["year_built"]).clip(lower=0)
+
+        # Категориальная эпоха застройки
+        bins = [-np.inf, 1917, 1957, 1985, 2005, 2015, np.inf]
+        labels = ["pre_1917", "stalinka", "soviet_panel", "early_modern", "modern_2005_2015", "new_2015_plus"]
+        df["building_era"] = pd.cut(df["year_built"], bins=bins, labels=labels).astype(str)
+
+        # --- 3. Локация и транспорт ---
+        df["is_walking_metro"] = (df["metro_distance_m"] <= 1000).astype(int)
+        df["center_to_metro_ratio"] = (df["distance_to_center_km"] * 1000.0) / (
+            df["metro_distance_m"].clip(lower=0) + 1.0
+        )
+
+        # --- 4. Comfort Score ---
+        has_furn = df["furniture"].astype(str).str.lower().isin(["частично", "полностью", "yes", "1"]).astype(int)
+        has_appl = df["appliances"].astype(str).str.lower().isin(["yes", "1", "true"]).astype(int)
+        has_balc = (df["balcony"] > 0).astype(int)
+        has_elev = (~is_no_elevator).astype(int)
+        has_park = df["parking"].astype(str).str.lower().isin(["открытая", "подземная", "yes", "1"]).astype(int)
+        df["comfort_score"] = has_furn + has_appl + has_balc + has_elev + has_park
+
+        # --- 5. Контекстные агрегаты (без утечки) ---
+        # Средняя площадь по (district, rooms) с fallback на district -> global
+        dr_keys = list(zip(df["district"], df["rooms"]))
+        mapped_dr_area = pd.Series(dr_keys, index=df.index).map(self.district_rooms_area_mean_)
+        mapped_d_area = df["district"].map(self.district_area_mean_).fillna(self.global_area_mean_)
+        ref_district_area = mapped_dr_area.fillna(mapped_d_area)
+        df["area_diff_district"] = df["total_area"] - ref_district_area
+
+        # Медиана метро по району
+        ref_metro = df["district"].map(self.district_metro_median_).fillna(self.global_metro_median_)
+        df["district_metro_diff"] = df["metro_distance_m"] - ref_metro
+
+        # Отношение площади к средней по типу дома
+        ref_ht_area = df["house_type"].map(self.house_type_area_mean_).fillna(self.global_area_mean_)
+        df["house_type_area_ratio"] = df["total_area"] / (ref_ht_area + eps)
+
+        return df
+
+    def set_output(self, *, transform=None):
+        return self
+
+def clip_non_negative(x):
+    return np.clip(x, 0, None)
