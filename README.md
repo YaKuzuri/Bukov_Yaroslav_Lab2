@@ -62,9 +62,9 @@ Bukov_Yaroslav_Lab2/
    ```bash
    python -m venv .venv
    # Для Linux/macOS:
-   source venv/bin/activate
+   source .venv/bin/activate
    # Для Windows:
-   venv\Scripts\activate
+   .venv\Scripts\activate
    ```
 
 3. Установите зависимости:
@@ -75,8 +75,6 @@ Bukov_Yaroslav_Lab2/
 ### Запуск Jupyter-ноутбуков
 Чтобы корректно работали импорты из локального пакета `modules`, **запускать Jupyter необходимо строго из корневой директории репозитория** (`Bukov_Yaroslav_Lab2/`):
 ```bash
-jupyter notebook
-# или
 jupyter lab
 ```
 
