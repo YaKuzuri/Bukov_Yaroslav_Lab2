@@ -36,7 +36,7 @@ def _register_custom_modules() -> None:
 
 _register_custom_modules()
 
-DEFAULT_MODEL_PATH = PROJECT_ROOT / "models" / "rent_price_model.joblib"
+DEFAULT_MODEL_PATH = PROJECT_ROOT / "models" / "cliped_rent_price_model.joblib"
 TARGET_COLUMN = "rent_rub"
 
 
