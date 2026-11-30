@@ -1,5 +1,6 @@
 data/
 venv/
+.venv/
 *.html
 # Скомпилированные файлы и кэш Python
 __pycache__/
