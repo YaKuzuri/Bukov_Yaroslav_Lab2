@@ -35,7 +35,7 @@ Bukov_Yaroslav_Lab2/
 │   ├── zerofixed_rent_price_model.joblib  # Pipeline лучшей модели из 03_modeling_zero_division.ipynb
 │   └── cliped_rent_price_model.joblib     # Pipeline лучшей модели из 04_modeling_del_outliers.ipynb (используется в inference.py)
 ├── reports/                               # Отчеты
-│   └── eda_report.html                    # Отчет по первичному EDA (Pandas Profiling)
+│   └── eda_report.html                    # Отчет по первичному EDA (Pandas Profiling) (игнорируется Git)
 └── modules/                               # Вспомогательные Python-модули (кастомные трансформеры, функции)
     ├── __init__.py                        # Инициализация пакета модулей
     ├── transformers.py                    # Модуль с функциями и классами предобработки и конструирования признаков
